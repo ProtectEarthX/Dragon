@@ -21,12 +21,13 @@ list, or (with a GMGN API key) from GMGN's smart money and KOL trade feeds.
 """
 
 import csv
+import json
 import math
 import os
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, Iterable, List, Optional
 
 from Dragon.net import (
@@ -35,6 +36,7 @@ from Dragon.net import (
 )
 from Dragon.traders import TopTraders, EthTopTraders, BscTopTraders
 
+CALIBRATION_FILE = os.path.join("Dragon", "data", "copytrade_calibration.json")
 CHAIN_FOLDERS = {"sol": "Solana", "eth": "Ethereum", "bsc": "BSC"}
 TOP_TRADERS = {"sol": TopTraders, "eth": EthTopTraders, "bsc": BscTopTraders}
 
@@ -57,6 +59,35 @@ class Settings:
     slippage: float = 0.03          # per side
     botFee: float = 0.01            # copy-trade bot fee, per side
     txFeeUsd: float = 0.30          # gas / priority fee per transaction, USD
+    # Verdict lines and the latency model. Defaults are hand-set; run
+    # ``python -m Dragon.copybacktest`` to measure them against real copy results.
+    trackCutoff: float = 60.0       # track score needed for COPY
+    copyCutoff: float = 55.0        # copyability score needed for COPY
+    driftPerSecond: float = 0.01    # price move per second of delay right after an early buy
+    shrinkTrades: float = 10.0      # ROI is pulled toward 0 as if this many break-even trades were added
+    maxFastFlipRate: float = 0.3    # share of positions sold within 5s that makes a wallet uncopyable
+
+    @classmethod
+    def load(cls, path: Optional[str] = None) -> "Settings":
+        """Defaults, overridden by a calibration file the backtest wrote, if there is one."""
+        path = path or CALIBRATION_FILE
+        settings = cls()
+        if path and os.path.exists(path):
+            try:
+                with open(path) as fileObj:
+                    values = json.load(fileObj).get("settings", {})
+            except (OSError, ValueError) as error:
+                log(f"Ignoring {path} ({error}).")
+                return settings
+            known = {f.name for f in fields(cls)}
+            for key, value in values.items():
+                if key in known and isinstance(value, (int, float)):
+                    setattr(settings, key, type(getattr(settings, key))(value))
+            log(f"Using calibrated copy-trade settings from {path}.")
+        return settings
+
+    def asDict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -91,6 +122,31 @@ def pick(data: Dict[str, Any], *keys) -> Optional[float]:
         if value is not None:
             return value
     return None
+
+
+def wilsonLower(rate: Optional[float], n: Optional[float], z: float = 1.645) -> Optional[float]:
+    """Lower bound of the win rate a wallet really has, given ``n`` trades (one-sided 95%).
+
+    5 wins out of 6 (83%) gives 0.50; 48 out of 80 (60%) gives 0.51. A raw win
+    rate rewards small samples; the bound does not.
+    """
+    if rate is None:
+        return None
+    if not n or n < 1:
+        return 0.0
+    rate = clamp(rate)
+    denominator = 1 + z * z / n
+    centre = rate + z * z / (2 * n)
+    margin = z * math.sqrt(rate * (1 - rate) / n + z * z / (4 * n * n))
+    return max(0.0, (centre - margin) / denominator)
+
+
+def shrinkRoi(roi: Optional[float], n: Optional[float], k: float = 10.0) -> Optional[float]:
+    """ROI pulled toward zero for small samples: roi * n / (n + k)."""
+    if roi is None:
+        return None
+    n = max(n or 0.0, 0.0)
+    return roi * n / (n + k) if (n + k) > 0 else roi
 
 
 def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -213,10 +269,11 @@ def estimateCopyRoi(profile: WalletProfile, settings: Settings) -> Optional[floa
     """What a follower keeps per unit traded, after delay, slippage and fees."""
     if profile.roi30d is None:
         return None
-    walletRoi = clamp(profile.roi30d, -0.9, 3.0)
+    trades = profile.tokens30d if profile.tokens30d is not None else profile.buys30d
+    walletRoi = clamp(shrinkRoi(profile.roi30d, trades, settings.shrinkTrades), -0.9, 3.0)
     early = profile.earlyEntryRate if profile.earlyEntryRate is not None else 0.5
-    # Low-cap tokens move about 1%/s right after a smart wallet buys; less for later entries.
-    drift = min(0.5, settings.latencySeconds * 0.01 * (0.3 + 0.7 * early))
+    # Low-cap tokens move about driftPerSecond right after a smart wallet buys; less for later entries.
+    drift = min(0.5, settings.latencySeconds * settings.driftPerSecond * (0.3 + 0.7 * early))
     # A long hold makes the entry delay matter less: the move is spread over the whole trade.
     if profile.avgHoldSeconds:
         drift *= clamp(600.0 / profile.avgHoldSeconds, 0.25, 1.0)
@@ -242,7 +299,7 @@ def scoreWallet(profile: WalletProfile, settings: Settings = None) -> Dict[str, 
         reasons.append(f"{p.buys30d:,.0f} buys in 30d looks like a bot")
     if p.avgHoldSeconds is not None and 0 < p.avgHoldSeconds < settings.minHoldSeconds:
         reasons.append(f"holds {p.avgHoldSeconds:.0f}s on average, too fast to copy")
-    if p.fastFlipRate is not None and p.fastFlipRate >= 0.3:
+    if p.fastFlipRate is not None and p.fastFlipRate >= settings.maxFastFlipRate:
         reasons.append(f"{p.fastFlipRate:.0%} of positions sold within 5s of buying")
     for tag in p.tags:
         if tag in UNCOPYABLE_TAGS:
@@ -261,9 +318,12 @@ def scoreWallet(profile: WalletProfile, settings: Settings = None) -> Dict[str, 
         recent = 1.0 if p.realized7d >= 0 else 1 + p.realized7d / abs(p.realized30d)
         if p.winrate7d is not None and p.winrate30d:
             recent = 0.5 * recent + 0.5 * clamp(p.winrate7d / p.winrate30d)
+    # Win rate and ROI are judged on what the sample can support, not their raw values.
+    winLow = wilsonLower(p.winrate30d, trades) if trades is not None else p.winrate30d
+    roiShrunk = shrinkRoi(p.roi30d, trades, settings.shrinkTrades) if trades is not None else p.roi30d
     track = weighted({
-        "winrate": (None if p.winrate30d is None else (p.winrate30d - 0.25) / 0.4, 0.2),
-        "roi": (None if p.roi30d is None else p.roi30d / 0.5, 0.2),
+        "winrate": (None if winLow is None else (winLow - 0.2) / 0.35, 0.2),
+        "roi": (None if roiShrunk is None else roiShrunk / 0.5, 0.2),
         "discipline": (None if bigLossShare is None else 1 - 2 * bigLossShare, 0.2),
         "recent": (recent, 0.2),
         "sample": (None if trades is None else (trades - 5) / 45, 0.2),
@@ -283,7 +343,7 @@ def scoreWallet(profile: WalletProfile, settings: Settings = None) -> Dict[str, 
 
     if reasons:
         verdict = "SKIP"
-    elif (track or 0) >= 60 and (copy or 0) >= 55:
+    elif (track or 0) >= settings.trackCutoff and (copy or 0) >= settings.copyCutoff:
         verdict = "COPY"
     else:
         verdict = "WATCH"
@@ -296,6 +356,7 @@ def scoreWallet(profile: WalletProfile, settings: Settings = None) -> Dict[str, 
         "estCopyRoi": copyRoi,
         "reasons": reasons,
         "style": styleOf(p),
+        "winrateLow": winLow,
     }
 
 
@@ -333,7 +394,7 @@ class CopyTradeFinder:
     chain = "sol"
 
     def __init__(self, settings: Settings = None):
-        self.settings = settings or Settings()
+        self.settings = settings or Settings.load()
         self.scraper = None
         self.lock = threading.Lock()
         self.foundOn = defaultdict(int)

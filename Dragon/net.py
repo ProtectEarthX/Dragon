@@ -405,6 +405,7 @@ class GmgnOpenApi:
         "/v1/user/smartmoney": 1,
         "/v1/user/kol": 1,
         "/v1/token/info": 1,
+        "/v1/market/token_kline": 2,
     }
 
     def __init__(self, apiKey: str, rate: float = 5.0, host: Optional[str] = None):
@@ -514,6 +515,37 @@ class GmgnOpenApi:
         if isinstance(data, dict):
             data = data.get("activities", data.get("list", []))
         return data if isinstance(data, list) else []
+
+    def walletActivityPages(self, chain: str, wallet: str, since: float = 0, maxPages: int = 30,
+                            limit: int = 100) -> List[Dict[str, Any]]:
+        """Buys and sells of a wallet, newest first, paging back until ``since`` (Unix seconds)."""
+        rows: List[Dict[str, Any]] = []
+        cursor = None
+        for _ in range(maxPages):
+            query: Dict[str, Any] = {"chain": chain, "wallet_address": wallet, "limit": limit,
+                                     "type": ["buy", "sell"]}
+            if cursor:
+                query["cursor"] = cursor
+            data = self.call("GET", "/v1/user/wallet_activity", query)
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                data = data["data"]
+            page = (data.get("activities") or data.get("list") or []) if isinstance(data, dict) else []
+            rows.extend(page)
+            cursor = data.get("next") if isinstance(data, dict) else None
+            oldest = min((toFloat(r.get("timestamp")) or 0 for r in page), default=0)
+            if not page or not cursor or (since and oldest and oldest < since):
+                break
+        return rows
+
+    def tokenKline(self, chain: str, address: str, resolution: str = "1m",
+                   start: Optional[int] = None, end: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Price candles (USD), oldest first. ``time`` is the candle open in Unix seconds."""
+        query: Dict[str, Any] = {"chain": chain, "address": address, "resolution": resolution}
+        if start is not None:
+            query["from"] = int(start)
+        if end is not None:
+            query["to"] = int(end)
+        return self.rows(self.call("GET", "/v1/market/token_kline", query))
 
     def smartMoneyTrades(self, chain: str, limit: int = 200) -> List[Dict[str, Any]]:
         """Recent trades by wallets GMGN tags as smart money."""
