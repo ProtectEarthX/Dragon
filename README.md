@@ -41,7 +41,7 @@ Tests
 `
 python -m unittest discover tests
 `
-<br>The tests fake GMGN's responses, so they run offline.
+<br>The tests fake GMGN's responses, so they run offline.<br>The copy-trade backtest tests also need <code>pip install hypothesis</code>.
 
 <h1 align="left">
 Bundle Checker 
@@ -104,6 +104,9 @@ Copy Trade Finder
 5. Results go to <code>Dragon/data/&lt;Chain&gt;/CopyTrade/</code>: a ranked CSV with every score and reason, and a .txt of the COPY wallets ready to load into your copy-trade bot.
 </p>
 <p>The cost model assumes a 3 second delay, 3% slippage and a 1% bot fee per side, and $0.30 in transaction fees per trade. Change them in <code>Settings</code> in <code>Dragon/copytrade.py</code>. Scores are an estimate from past trades, not a promise of future profit: start any copy small.</p>
+<p><b>Check the scores against real copy results</b> (needs <code>GMGN_API_KEY</code>):<br>
+<code>python -m Dragon.copybacktest --chain sol --wallets 60</code><br>
+It takes wallets from GMGN's smart money and KOL feeds, rebuilds each one's profile from only the trades before a past date, scores it, then replays copying its next week of buys on real price candles with your delay, slippage and fees. It reports the copy ROI of COPY, WATCH and SKIP wallets against copying the whole feed, and the rank correlation between the scores and the copy ROI, with 95% confidence intervals. Thresholds tuned on older dates are tested on the newest one; only if they still pass are they saved to <code>Dragon/data/copytrade_calibration.json</code>, which the finder then uses. Every response is cached in <code>Dragon/data/backtest_cache/</code>, so <code>--offline --now &lt;time&gt;</code> replays a run without any requests. With a GMGN Pro key, <code>--resolution 1s</code> prices the delay exactly instead of interpolating within 1 minute candles.</p>
 
 <h1 align="left">
 Top Holders Scraper
